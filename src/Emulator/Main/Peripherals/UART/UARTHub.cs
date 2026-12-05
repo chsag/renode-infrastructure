@@ -42,7 +42,7 @@ namespace Antmicro.Renode.Peripherals.UART
         public UARTHub(bool loopback) : base(loopback) { }
     }
 
-    public class UARTHubBase<I, T> : IExternal, IHasOwnLife, IConnectable<I>
+    public class UARTHubBase<I, T> : IExternal, IConnectable<I>
         where I : class, IUART<T>
         where T : IBinaryInteger<T>
     {
@@ -80,23 +80,9 @@ namespace Antmicro.Renode.Peripherals.UART
                     d = x => HandleCharReceived(x, TimeDomainsManager.Instance.VirtualTimeStamp, uart);
                 }
                 uarts.Add(uart, d);
+                uartMachines.Add(uart, uart.GetMachine());
                 uart.CharReceived += d;
             }
-        }
-
-        public void Start()
-        {
-            Resume();
-        }
-
-        public void Pause()
-        {
-            started = false;
-        }
-
-        public void Resume()
-        {
-            started = true;
         }
 
         public virtual void DetachFrom(I uart)
@@ -110,10 +96,9 @@ namespace Antmicro.Renode.Peripherals.UART
 
                 uart.CharReceived -= uarts[uart];
                 uarts.Remove(uart);
+                uartMachines.Remove(uart);
             }
         }
-
-        public bool IsPaused => !started;
 
         public bool StrictMode
         {
@@ -155,6 +140,16 @@ namespace Antmicro.Renode.Peripherals.UART
             set => frameErrorRate = ValidateRate(nameof(FrameErrorRate), value);
         }
 
+        // NOTE: This is required by some of the UART models due to the fact, that some implementations
+        //       can have the delay "baked-in" into the TX/RX FIFO. Due to "hacky" nature of this option,
+        //       it shouldn't be relied upon and instead proper, general solution for handling baudrate-related
+        //       delay should be developed.
+        public bool ImmediateLoopback
+        {
+            get => immediateLoopback;
+            set => immediateLoopback = value;
+        }
+
         public event Action<I, T> DataTransmitted;
 
         public event Action<I, I, T> DataRouted;
@@ -162,7 +157,6 @@ namespace Antmicro.Renode.Peripherals.UART
         private static readonly Bits[] allStopBitValues = Enum.GetValues<Bits>();
         private static readonly byte[] allBitPositions = Enumerable.Range(0, default(T).GetByteCount() * 8).Select(x => (byte)x).ToArray();
 
-        protected bool started;
         protected bool strictMode;
         protected readonly bool shouldLoopback;
         protected readonly Dictionary<I, Action<T>> uarts;
@@ -171,11 +165,6 @@ namespace Antmicro.Renode.Peripherals.UART
 
         private void HandleCharReceived(T obj, TimeStamp when, I sender)
         {
-            if(!started)
-            {
-                return;
-            }
-
             DataTransmitted?.Invoke(sender, obj);
 
             lock(locker)
@@ -200,6 +189,11 @@ namespace Antmicro.Renode.Peripherals.UART
                         localWhen = when + drecipient.CharacterReceptionDelay;
                     }
 
+                    if(recipient == sender && immediateLoopback)
+                    {
+                        localWhen = TimeDomainsManager.Instance.VirtualTimeStamp;
+                    }
+
                     // Only send extra info in strict mode, as the model might otherwise not deliver the message
                     if(recipient is IUARTWithFrameInfo<T> frameRecipient && StrictMode)
                     {
@@ -222,19 +216,47 @@ namespace Antmicro.Renode.Peripherals.UART
                             frame.StopBits = allStopBitValues.Where(x => x != frame.StopBits).ElementAt(rng.Next(allStopBitValues.Length - 1));
                         }
 
-                        recipient.GetMachine().HandleTimeDomainEvent(frameRecipient.WriteChar, obj, frame, localWhen, () =>
+                        // For loopback, we use Machine.ScheduleAction instead, as that does not wait for the next sync state
+                        if(recipient == sender)
                         {
-                            DataRouted?.Invoke(sender, recipient, obj);
-                        });
+                            // When immediate loopback is used, the current timestamp might be one tick in the past compared to the when. This guards against that condition
+                            var delay = immediateLoopback ? TimeInterval.Empty : (localWhen.TimeElapsed - when.TimeElapsed);
+                            uartMachines[recipient].ScheduleAction(delay, (_) =>
+                            {
+                                frameRecipient.WriteChar(obj, frame);
+                                DataRouted?.Invoke(sender, recipient, obj);
+                            });
+                        }
+                        else
+                        {
+                            uartMachines[recipient].HandleTimeDomainEvent(frameRecipient.WriteChar, obj, frame, localWhen, () =>
+                            {
+                                DataRouted?.Invoke(sender, recipient, obj);
+                            });
+                        }
                     }
                     else
                     {
                         if(!StrictMode || compatible)
                         {
-                            recipient.GetMachine().HandleTimeDomainEvent(recipient.WriteChar, obj, localWhen, () =>
+                            // For loopback, we use Machine.ScheduleAction instead, as that does not wait for the next sync state
+                            if(recipient == sender)
                             {
-                                DataRouted?.Invoke(sender, recipient, obj);
-                            });
+                                // When immediate loopback is used, the current timestamp might be one tick in the past compared to the when. This guards against that condition
+                                var delay = immediateLoopback ? TimeInterval.Empty : (localWhen.TimeElapsed - when.TimeElapsed);
+                                uartMachines[recipient].ScheduleAction(delay, (_) =>
+                                {
+                                    recipient.WriteChar(obj);
+                                    DataRouted?.Invoke(sender, recipient, obj);
+                                });
+                            }
+                            else
+                            {
+                                uartMachines[recipient].HandleTimeDomainEvent(recipient.WriteChar, obj, localWhen, () =>
+                                {
+                                    DataRouted?.Invoke(sender, recipient, obj);
+                                });
+                            }
                         }
                         else
                         {
@@ -321,5 +343,9 @@ namespace Antmicro.Renode.Peripherals.UART
         private int maximumFlippedBits;
         private double droppedCharacterRate;
         private double frameErrorRate;
+        private bool immediateLoopback;
+
+        // Peripherals never change machines so we just get their machines when UART gets attached and cache here.
+        private readonly Dictionary<I, IMachine> uartMachines = [];
     }
 }

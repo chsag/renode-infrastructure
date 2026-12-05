@@ -21,18 +21,14 @@ using Antmicro.Renode.Core;
 using Antmicro.Renode.Exceptions;
 using Antmicro.Renode.Logging;
 using Antmicro.Renode.Peripherals.Bus;
-using Antmicro.Renode.UserInterface;
 using Antmicro.Renode.Utilities;
 
 using K4os.Compression.LZ4;
-
-using Microsoft.CSharp.RuntimeBinder;
 
 using Endianess = ELFSharp.ELF.Endianess;
 
 namespace Antmicro.Renode.Peripherals.Memory
 {
-    [Icon("memory")]
     public sealed class MappedMemory : IBytePeripheral, IWordPeripheral, IDoubleWordPeripheral, IQuadWordPeripheral, IMapped, IDisposable, IKnownSize, ISpeciallySerializable, IMemory, IMultibyteWritePeripheral, ICanLoadFiles, IEndiannessAware, IHasDelayedInvalidationContext
     {
         public MappedMemory(IMachine machine, long size, int? segmentSize = null, string sharedMemoryFileRoot = null)
@@ -65,12 +61,16 @@ namespace Antmicro.Renode.Peripherals.Memory
         public void TouchSegment(int segmentNo)
         {
             CheckSegmentNo(segmentNo);
-            if(segments[segmentNo] == IntPtr.Zero)
+            lock(segments)
             {
+                if(segments[segmentNo] != IntPtr.Zero)
+                {
+                    return;
+                }
+
                 var allocSeg = AllocateSegment(segmentNo);
                 var originalPointer = (long)allocSeg;
                 var alignedPointer = (IntPtr)((originalPointer + Alignment - 1) & ~(Alignment - 1));
-                segments[segmentNo] = alignedPointer;
                 if(UsingSharedMemory)
                 {
                     sharedSegments[segmentNo].AlignmentOffset = (ulong)alignedPointer - (ulong)allocSeg;
@@ -79,11 +79,8 @@ namespace Antmicro.Renode.Peripherals.Memory
                     allocSeg.ToInt64(), segmentNo, alignedPointer.ToInt64()));
                 originalPointers[segmentNo] = allocSeg;
                 LibCWrapper.MemSet(alignedPointer, ResetByte, SegmentSize);
-                var segmentTouched = SegmentTouched;
-                if(segmentTouched != null)
-                {
-                    segmentTouched(segmentNo);
-                }
+                segments[segmentNo] = alignedPointer;
+                SegmentTouched?.Invoke(segmentNo);
             }
         }
 
@@ -677,19 +674,11 @@ namespace Antmicro.Renode.Peripherals.Memory
             this.NoisyLog("Invalidating memory fragment at 0x{0:X} of size {1} bytes.", start, length);
 
             var registrationPoints = GetRegistrationPoints();
-            foreach(var cpu in machine.SystemBus.GetCPUs().OfType<CPU.ICPU>())
+            foreach(var cpu in machine.SystemBus.GetCPUs().OfType<CPU.TranslationCPU>())
             {
                 foreach(var regPoint in registrationPoints)
                 {
-                    try
-                    {
-                        //it's dynamic to avoid cyclic dependency to TranslationCPU
-                        ((dynamic)cpu).OrderTranslationBlocksInvalidation(new IntPtr(regPoint + start), new IntPtr(regPoint + start + length), delayedInvalidation);
-                    }
-                    catch(RuntimeBinderException)
-                    {
-                        // CPU does not implement `InvalidateTranslationBlocks`, there is not much we can do
-                    }
+                    cpu.OrderTranslationBlocksInvalidation(new IntPtr(regPoint + start), new IntPtr(regPoint + start + length), delayedInvalidation);
                 }
             }
         }

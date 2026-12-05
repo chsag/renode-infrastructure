@@ -23,7 +23,6 @@ using Antmicro.Renode.Logging;
 using Antmicro.Renode.Peripherals.Bus.Wrappers;
 using Antmicro.Renode.Peripherals.CPU;
 using Antmicro.Renode.Peripherals.Memory;
-using Antmicro.Renode.UserInterface;
 using Antmicro.Renode.Utilities;
 
 using ELFSharp.ELF;
@@ -39,8 +38,6 @@ namespace Antmicro.Renode.Peripherals.Bus
     /// <summary>
     ///     The <c>SystemBus</c> is the main system class, where all data passes through.
     /// </summary>
-    [Icon("sysbus")]
-    [ControllerMask(typeof(IPeripheral))]
     public sealed partial class SystemBus : IBusController, IDisposable, IHasPreservableState
     {
         internal SystemBus(IMachine machine)
@@ -390,7 +387,7 @@ namespace Antmicro.Renode.Peripherals.Bus
         }
 
         /// <remarks>Doesn't include peripherals registered using NullRegistrationPoints.</remarks>
-        public IEnumerable<BusRangeRegistration> GetRegistrationPoints(IBusPeripheral peripheral, ICPU context)
+        public IEnumerable<BusRangeRegistration> GetRegistrationPoints(IBusPeripheral peripheral, IPeripheral context)
         {
             return GetAccessiblePeripheralsForContext(context)
                 .Where(x => x.Peripheral == peripheral)
@@ -552,12 +549,12 @@ namespace Antmicro.Renode.Peripherals.Bus
             }
         }
 
-        public void Tag(Range range, string tag, ulong defaultValue = 0, bool pausing = false, bool silent = false, bool overridePeripheralAccesses = false)
+        public void Tag(Range range, string tag, ulong defaultValue = 0, bool pausing = false, bool silent = false, bool overridePeripheralAccesses = false, bool oneShot = false, bool throwException = false)
         {
             var intersectings = tags.Where(x => x.Key.Intersects(range)).ToArray();
             if(intersectings.Length == 0)
             {
-                tags.Add(range, new TagEntry { Name = tag, DefaultValue = defaultValue, Silent = silent, OverridePeripheralAccesses = overridePeripheralAccesses });
+                tags.Add(range, new TagEntry { Name = tag, DefaultValue = defaultValue, Silent = silent, OverridePeripheralAccesses = overridePeripheralAccesses, OneShot = oneShot, ThrowException = throwException });
 
                 var onMappedMemory  = GetRegisteredPeripherals()
                     .Where(x => x.Peripheral is MappedMemory)
@@ -584,24 +581,29 @@ namespace Antmicro.Renode.Peripherals.Bus
             var parentName = intersectings[0].Value.Name;
             var parentDefaultValue = intersectings[0].Value.DefaultValue;
             var parentSilent = intersectings[0].Value.Silent;
+            var parentThrowException = intersectings[0].Value.ThrowException;
             var parentPausing = pausingTags.Contains(parentName);
             if(!parentRange.Contains(range))
             {
                 throw new RecoverableException(string.Format(
                     "Currently subtag has to be completely contained in other tag, in this case {0}.", parentName));
             }
+            if(oneShot)
+            {
+                throw new RecoverableException(string.Format("Subtags can't be set as oneShot. This tag would overlap with {0}", parentName));
+            }
             RemoveTag(parentRange.StartAddress);
             var parentRangeAfterSplitSizeLeft = range.StartAddress - parentRange.StartAddress;
             if(parentRangeAfterSplitSizeLeft > 0)
             {
-                Tag(new Range(parentRange.StartAddress, parentRangeAfterSplitSizeLeft), parentName, parentDefaultValue, parentPausing, parentSilent);
+                Tag(new Range(parentRange.StartAddress, parentRangeAfterSplitSizeLeft), parentName, parentDefaultValue, parentPausing, parentSilent, throwException: parentThrowException);
             }
             var parentRangeAfterSplitSizeRight = parentRange.EndAddress - range.EndAddress;
             if(parentRangeAfterSplitSizeRight > 0)
             {
-                Tag(new Range(range.EndAddress + 1, parentRangeAfterSplitSizeRight), parentName, parentDefaultValue, parentPausing, parentSilent);
+                Tag(new Range(range.EndAddress + 1, parentRangeAfterSplitSizeRight), parentName, parentDefaultValue, parentPausing, parentSilent, throwException: parentThrowException);
             }
-            Tag(range, $"{parentName}{TagNestSymbol}{tag}", defaultValue, pausing, silent, overridePeripheralAccesses);
+            Tag(range, $"{parentName}{TagNestSymbol}{tag}", defaultValue, pausing, silent, overridePeripheralAccesses, throwException: throwException);
         }
 
         public void ApplySVD(string path)
@@ -827,7 +829,7 @@ namespace Antmicro.Renode.Peripherals.Bus
         {
             cpu = null;
             cpuState = default;
-            if(!threadLocalContext.InUse || !threadLocalContext.InitiatorState.HasValue)
+            if(!threadLocalContext.InitiatorState.HasValue)
             {
                 return false;
             }
@@ -866,7 +868,7 @@ namespace Antmicro.Renode.Peripherals.Bus
 
         public bool TryGetTransactionInitiator(out IPeripheral initiator)
         {
-            if(threadLocalContext.InUse && threadLocalContext.Initiator != null)
+            if(threadLocalContext.Initiator != null)
             {
                 initiator = threadLocalContext.Initiator;
                 return true;
@@ -891,7 +893,6 @@ namespace Antmicro.Renode.Peripherals.Bus
             cachedCpuId.Dispose();
             threadLocalContext.Dispose();
             globalLookup.Dispose();
-            cpuSync.Dispose();
             foreach(var lookup in localLookups.Values)
             {
                 lookup.Dispose();
@@ -903,6 +904,7 @@ namespace Antmicro.Renode.Peripherals.Bus
 #endif
                 peripherals.Dispose();
             }
+            cpuSync.Dispose();
         }
 
         public void WriteBytes(byte[] bytes, ulong address, long count, bool onlyMemory = false, IPeripheral context = null, ulong? cpuState = null)
@@ -931,15 +933,20 @@ namespace Antmicro.Renode.Peripherals.Bus
                 }
                 foreach(var target in targets)
                 {
-                    var multibytePeripheral = target.What.Peripheral as IMultibyteWritePeripheral;
-                    if(multibytePeripheral != null)
+                    if(target.What.Peripheral is IMultibyteWritePeripheral multibytePeripheral)
                     {
-                        checked
+                        if(target.What.Peripheral is IAbsoluteAddressAware absoluteAddressAwarePeripheral)
                         {
-                            var invalidationCtx = delayedInvalidation ? multibytePeripheral as IHasDelayedInvalidationContext : null;
-                            using(var ctx = invalidationCtx?.EnterDelayedInvalidationContext())
+                            absoluteAddressAwarePeripheral.SetAbsoluteAddress(address);
+                        }
+
+                        var invalidationCtx = delayedInvalidation ? multibytePeripheral as IHasDelayedInvalidationContext : null;
+                        using(var ctx = invalidationCtx?.EnterDelayedInvalidationContext())
+                        {
+                            checked
                             {
-                                multibytePeripheral.WriteBytes(checked((long)(target.Offset - target.What.RegistrationPoint.Range.StartAddress + target.What.RegistrationPoint.Offset)), bytes, startingIndex + (int)target.SourceIndex, (int)target.SourceLength);
+                                var peripheralAddress = (long)(target.Offset - target.What.RegistrationPoint.Range.StartAddress + target.What.RegistrationPoint.Offset);
+                                multibytePeripheral.WriteBytes(peripheralAddress, bytes, startingIndex + (int)target.SourceIndex, (int)target.SourceLength);
                             }
                         }
                     }
@@ -992,12 +999,18 @@ namespace Antmicro.Renode.Peripherals.Bus
                 }
                 foreach(var target in targets)
                 {
-                    var memory = target.What.Peripheral as MappedMemory;
-                    if(memory != null)
+                    if(target.What.Peripheral is IMultibyteWritePeripheral multibytePeripheral)
                     {
+                        if(target.What.Peripheral is IAbsoluteAddressAware absoluteAddressAwarePeripheral)
+                        {
+                            absoluteAddressAwarePeripheral.SetAbsoluteAddress(address);
+                        }
+
                         checked
                         {
-                            memory.ReadBytes(checked((long)(target.Offset - target.What.RegistrationPoint.Range.StartAddress + target.What.RegistrationPoint.Offset)), (int)target.SourceLength, destination, startIndex + (int)target.SourceIndex);
+                            var peripheralAddress = (long)(target.Offset - target.What.RegistrationPoint.Range.StartAddress + target.What.RegistrationPoint.Offset);
+                            var buffer = multibytePeripheral.ReadBytes(peripheralAddress, (int)target.SourceLength);
+                            Array.Copy(buffer, 0, destination, startIndex + (int)target.SourceIndex, (int)target.SourceLength);
                         }
                     }
                     else
@@ -1165,13 +1178,7 @@ namespace Antmicro.Renode.Peripherals.Bus
 
         public IPeripheral WhatPeripheralIsAt(ulong address, IPeripheral context = null, ulong? initiatorState = null)
         {
-            var registered = GetAccessiblePeripheralsForContext(context, initiatorState)
-                .FirstOrDefault(x => x.RegistrationPoint.Range.Contains(address));
-            if(registered != null)
-            {
-                return registered.Peripheral;
-            }
-            return null;
+            return GetBusRegistered(address, context, initiatorState)?.Peripheral;
         }
 
         /// <summary>Checks what is at a given address.</summary>
@@ -1189,7 +1196,7 @@ namespace Antmicro.Renode.Peripherals.Bus
         /// </returns>
         public IBusRegistered<IBusPeripheral> WhatIsAt(ulong address, IPeripheral context = null)
         {
-            return GetAccessiblePeripheralsForContext(context).FirstOrDefault(x => x.RegistrationPoint.Range.Contains(address));
+            return GetBusRegistered(address, context);
         }
 
         public IEnumerable<IBusRegistered<IBusPeripheral>> GetRegistrationsForPeripheralType<T>(IPeripheral context = null)
@@ -1555,7 +1562,8 @@ namespace Antmicro.Renode.Peripherals.Bus
 
         private static MappedSegmentWrapper FromRegistrationPointToSegmentWrapper(IMappedSegment segment, BusRangeRegistration registrationPoint, ICPUWithMappedMemory context)
         {
-            if(segment.StartingOffset >= registrationPoint.Range.Size + registrationPoint.Offset)
+            if(segment.StartingOffset + segment.Size <= registrationPoint.Offset
+                || segment.StartingOffset >= registrationPoint.Range.Size + registrationPoint.Offset)
             {
                 return null;
             }
@@ -1637,7 +1645,7 @@ namespace Antmicro.Renode.Peripherals.Bus
 
         private bool TryGetCurrentCPUId(out int cpuId)
         {
-            if(threadLocalContext.InUse && threadLocalContext.Initiator is ICPU cpu)
+            if(threadLocalContext.Initiator is ICPU cpu)
             {
                 cpuId = idByCpu[cpu];
                 return true;
@@ -1779,6 +1787,24 @@ namespace Antmicro.Renode.Peripherals.Bus
             return context != null ? locals.Concat(peripheralsCollectionByContext[null].Peripherals) : locals;
         }
 
+        /// <summary>
+        /// The method gets peripheral registered at the given address for the given context and falls back to searching the global (`null`) context
+        /// if no peripheral is found in a peripheral collection for given non-null `context` and `initiatorState`.
+        /// </summary>
+        /// <remarks>
+        /// This method has much better performance than calling `GetAccessiblePeripheralsForContext` and filtering its results because
+        /// `PeripheralCollection.FindBusRegistered` uses an optimized registration lookup.
+        /// </remarks>
+        private IBusRegistered<IBusPeripheral> GetBusRegistered(ulong address, IPeripheral context, ulong? initiatorState = null)
+        {
+            IBusRegistered<IBusPeripheral> localBusRegistered = null;
+            if(context is not null || initiatorState is not null)
+            {
+                localBusRegistered = peripheralsCollectionByContext.GetValue(context, initiatorState).FindBusRegistered(address);
+            }
+            return localBusRegistered ?? peripheralsCollectionByContext[null].FindBusRegistered(address);
+        }
+
         private void FillAccessMethodsWithTaggedMethods(IBusPeripheral peripheral, string tag, ref PeripheralAccessMethods methods)
         {
             methods.Peripheral = peripheral;
@@ -1872,7 +1898,7 @@ namespace Antmicro.Renode.Peripherals.Bus
 
             // We need to pass in Endianess as a default because at this point the peripheral
             // is not yet associated with a machine.
-            Endianess periEndianess = peripheral.GetEndianness(Endianess);
+            var periEndianess = peripheral.GetEndianness(Endianess);
             // Note that the condition for applying ReadByteUsingDoubleWordBigEndian et al is different than the condition
             // for byte-swapping correctly-sized accesses! The former is needed for all big-endian peripherals, the
             // latter - only in the cross-endianness case. This is to ensure that on a big-endian bus, reading a byte
@@ -2461,6 +2487,10 @@ namespace Antmicro.Renode.Peripherals.Bus
             {
                 // Direct hit - the address is the start address of a tag
                 foundTag = tags.Values[tagIdx];
+                if(foundTag.Value.OneShot)
+                {
+                    tags.RemoveAt(tagIdx);
+                }
                 return true;
             }
             if(tagIdx == -1)
@@ -2474,6 +2504,10 @@ namespace Antmicro.Renode.Peripherals.Bus
             {
                 // The tag with the start address earlier than us contians us
                 foundTag = tags.Values[~tagIdx - 1];
+                if(foundTag.Value.OneShot)
+                {
+                    tags.RemoveAt(~tagIdx - 1);
+                }
                 return true;
             }
             // The earlier tag ends before the address
@@ -2494,7 +2528,9 @@ namespace Antmicro.Renode.Peripherals.Bus
         private ulong ReportNonExistingRead(ulong address, TagEntry? tag, SysbusAccessWidth type)
         {
             Interlocked.Increment(ref unexpectedReads);
-            if(UnhandledAccessBehaviour == UnhandledAccessBehaviour.ThrowException)
+            if(UnhandledAccessBehaviour == UnhandledAccessBehaviour.ThrowException
+                || (UnhandledAccessBehaviour == UnhandledAccessBehaviour.ThrowExceptionIfNotTagged && tag == null)
+                || (tag?.ThrowException ?? false))
             {
                 throw new BusAccessException(BusAccessError.AddressError);
             }
@@ -2540,7 +2576,9 @@ namespace Antmicro.Renode.Peripherals.Bus
         private void ReportNonExistingWrite(ulong address, ulong value, TagEntry? tag, SysbusAccessWidth type)
         {
             Interlocked.Increment(ref unexpectedWrites);
-            if(UnhandledAccessBehaviour == UnhandledAccessBehaviour.ThrowException)
+            if(UnhandledAccessBehaviour == UnhandledAccessBehaviour.ThrowException
+                || (UnhandledAccessBehaviour == UnhandledAccessBehaviour.ThrowExceptionIfNotTagged && tag == null)
+                || (tag?.ThrowException ?? false))
             {
                 throw new BusAccessException(BusAccessError.AddressError);
             }
@@ -2742,13 +2780,16 @@ namespace Antmicro.Renode.Peripherals.Bus
             public ulong DefaultValue;
             public bool Silent;
             public bool OverridePeripheralAccesses;
+            public bool OneShot;
+            public bool ThrowException;
         }
 
         private class ThreadLocalContext : IDisposable
         {
             public ThreadLocalContext()
             {
-                context = new ThreadLocal<Tuple<IPeripheral, ulong?>>(() => null, true);
+                // We don't need values from other threads which is why `trackAllValues: false`.
+                localContextStack = new ThreadLocal<ContextStack>(static () => new ContextStack(), trackAllValues: false);
                 emptyDisposable.Disable();
             }
 
@@ -2758,28 +2799,32 @@ namespace Antmicro.Renode.Peripherals.Bus
                 {
                     return emptyDisposable;
                 }
-                var previousContext = context.Value;
-                context.Value = Tuple.Create(cpu, initiatorState);
-                return DisposableWrapper.New(() =>
-                {
-                    context.Value = previousContext;
-                });
+                localContextStack.Value.Push((cpu, initiatorState));
+                return localContextStack.Value;
             }
 
             public void Dispose()
             {
-                context.Dispose();
+                localContextStack.Dispose();
             }
 
-            public bool InUse => context.Value != null;
+            public bool InUse => localContextStack.Value.Count > 0;
 
-            public IPeripheral Initiator => context.Value.Item1;
+            public IPeripheral Initiator => InUse ? localContextStack.Value.Peek().Initiator : null;
 
-            public ulong? InitiatorState => context.Value.Item2;
+            public ulong? InitiatorState => InUse ? localContextStack.Value.Peek().InitiatorState : null;
 
-            private readonly ThreadLocal<Tuple<IPeripheral, ulong?>> context;
+            private readonly ThreadLocal<ContextStack> localContextStack;
 
             private static readonly DisposableWrapper emptyDisposable = new DisposableWrapper();
+
+            private class ContextStack : Stack<(IPeripheral Initiator, ulong? InitiatorState)>, IDisposable
+            {
+                public void Dispose()
+                {
+                    _ = Pop();
+                }
+            }
         }
 
         // It doesn't implement IDictionary because serialization doesn't work correctly for dictionaries without two generic parameters.

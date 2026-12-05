@@ -402,6 +402,8 @@ namespace Antmicro.Renode.Peripherals.CPU
                 : base(machine, "rv32imfv_zve32x_zicsr_zifencei_zbb", hartId: hartId, privilegeLevels: PrivilegeLevels.Machine, pmpEntryCount: 0)
             {
                 this.parent = parent;
+                // NOTE: VLEN is preserved across resets. See `cpu_reset` in tlib.
+                this.VectorRegisterLength = 128;
 
                 this.AddHookAtWfiStateChange(HandleWfi);
                 this.AddHookAtInterruptBegin(exceptionIndex =>
@@ -452,6 +454,14 @@ namespace Antmicro.Renode.Peripherals.CPU
 
                 AddHookOnMmuFault((faultAddress, accessType, faultyWindowId, firstTry) =>
                 {
+                    // Only signal the fault if the memory access that caused it originated
+                    // from Coral itself. This logic prevents raising faults on accesses that
+                    // were initiated by e.g. GDB during debugging.
+                    if(!machine.GetSystemBus(parent).TryGetCurrentCPU(out var cpu) || cpu != this)
+                    {
+                        return ExternalMmuResult.NoFault;
+                    }
+
                     this.DebugLog("Fault encountered: External MMU fault @ 0x{0:x}, access type {1}", faultAddress, accessType);
                     // FAULT is sticky until core reset (RESET_CONTROL.RESET), matching Coral NPU RTL.
                     Faulted = true;
